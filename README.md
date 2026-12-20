@@ -41,6 +41,7 @@ issue refunds or change anything in your Stripe account.
    | Permission (as shown in the Dashboard) | Level | Permission ID | Used for |
    | --- | --- | --- | --- |
    | Balance | Read | `balance_read` | Balance and balance transactions |
+   | Balance Transaction Sources | Read | `balance_transaction_source_read` | Loading the payment/refund/payout behind each transaction |
    | Charges and Refunds | Read | `charge_read` | Customer name, order number, refunds |
    | Payment Intents | Read | `payment_intent_read` | Order number from the WooCommerce plugin |
    | Payouts | Read | `payout_read` | Payout date and ID |
@@ -62,7 +63,7 @@ issue refunds or change anything in your Stripe account.
    ```
 
 **Checking the key:** run `./run.sh --dry-run`. A missing permission shows up as a Stripe
-*permission error* naming the missing permission. Missing reporting/file permissions only
+*permission error* that names the missing permission ID and links to the key's edit page. Missing reporting/file permissions only
 disable the fee invoice check; the export itself still works.
 
 **Good practice**

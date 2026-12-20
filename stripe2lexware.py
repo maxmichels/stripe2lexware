@@ -432,9 +432,17 @@ def main() -> int:
             print("Hinweis: --since wird nur beim ersten Lauf benötigt und hier ignoriert.\n")
         since = max(first_since, (last or datetime.now(TZ)) - timedelta(days=LOOKBACK_DAYS))
 
-    balance_before = stripe_balance_eur(stripe)
-    txns = [t for t in fetch_txns(stripe, int(since.timestamp())) if t["id"] not in done]
-    balance_after = stripe_balance_eur(stripe)
+    try:
+        balance_before = stripe_balance_eur(stripe)
+        txns = [t for t in fetch_txns(stripe, int(since.timestamp())) if t["id"] not in done]
+        balance_after = stripe_balance_eur(stripe)
+    except _err(stripe, "PermissionError") as e:
+        print(f"✘ Fehlende Berechtigung am Stripe-Key:\n  {e.user_message or e}\n"
+              f"  Benötigte Rechte: siehe README → \"Create the Stripe API key\".", file=sys.stderr)
+        return 1
+    except _err(stripe, "AuthenticationError") as e:
+        print(f"✘ Stripe-Key ungültig oder widerrufen: {e.user_message or e}", file=sys.stderr)
+        return 1
     if balance_before != balance_after:
         print("✘ Während des Abrufs hat sich das Stripe-Guthaben geändert. Bitte gleich nochmal starten.",
               file=sys.stderr)
