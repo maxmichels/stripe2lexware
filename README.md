@@ -1,5 +1,7 @@
 # stripe2lexware
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 Export Stripe transactions — payments, refunds, fees and payouts — as CSV files for the
 **bank account without connection** ("Konto ohne Verbindung") in **Lexware Office**
 (formerly lexoffice).
@@ -182,3 +184,11 @@ Reported months are stored in `fee_invoices.txt` in the export folder.
 
 Not affiliated with Stripe or Lexware. No tax advice. Check the results and how to book them with
 your tax advisor. Provided as is, without warranty.
+
+## License
+
+Copyright (C) 2026 Max Michels
+
+stripe2lexware is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License v3.0](LICENSE) or (at your option) any later version.
+If you distribute a modified version, you must publish its source code under the same license.
