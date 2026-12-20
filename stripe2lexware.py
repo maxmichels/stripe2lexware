@@ -344,7 +344,7 @@ def check_fee_invoices(stripe, export_dir: Path, dry_run: bool) -> None:
         status, data = run_fee_report(stripe, month)
         if status == "keine_rechte":
             print(f"  ⚠ {month}: keine Berechtigung – {data}\n"
-                  f"    Key braucht: Report Runs (Schreiben), Report Types + Files (Lesen).")
+                  f"    Key braucht Leserecht für „Report Runs and Report Types“ und „Files“ (siehe README).")
             return
         if status == "nicht_verfuegbar":
             print(f"  · {month}: noch keine Rechnung ({data})")
