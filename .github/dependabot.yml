@@ -1,0 +1,13 @@
+# Weekly pull requests for new versions of the pinned Python dependencies
+# and of the GitHub Actions used in this repository.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

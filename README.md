@@ -34,7 +34,7 @@ bank account. The account balance in Lexware then equals your Stripe balance.
 ## Quick start
 
 ```bash
-git clone <REPO-URL> stripe2lexware
+git clone https://github.com/maxmichels/stripe2lexware.git
 cd stripe2lexware
 ./run.sh                                  # creates .env from .env.example and stops
 # fill in .env (see "Create the Stripe API key"), then:
