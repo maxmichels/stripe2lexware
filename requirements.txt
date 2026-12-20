@@ -1,0 +1,4 @@
+# stripe >= 17.1 wird für den Gebührenrechnungs-Bericht (tax_invoice_month) benötigt.
+# Obergrenze schützt vor ungetesteten Major-Updates.
+stripe>=17.1,<18
+python-dotenv>=1.0,<2

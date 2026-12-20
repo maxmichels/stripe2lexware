@@ -1,0 +1,54 @@
+# ---- Geheimnisse und lokale Umgebung – niemals ins Repo
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# ---- Buchhaltungsdaten gehören nicht ins Repo (liegen im EXPORT_DIR, z. B. OneDrive)
+export/
+export-test/
+*.csv
+*.sqlite
+*.tmp
+
+# ---- macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# ---- Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+
+# ---- OneDrive / Office-Sperrdateien
+~$*
+.~lock.*
+
+# ---- Editoren
+.vscode/
+.idea/
+*.swp
+*~
