@@ -1,5 +1,5 @@
-# Exakt festgelegte Versionen (Schutz vor manipulierten oder fehlerhaften neuen Releases).
-# Updates bewusst hier anheben, testen und committen.
-# stripe >= 17.1 wird für den Gebührenrechnungs-Bericht (tax_invoice_month) benötigt.
+# Exact versions pinned on purpose (protection against compromised or broken new releases).
+# To update: raise the versions here, test, commit.
+# stripe >= 17.1 is required for the fee invoice report (tax_invoice_month).
 stripe==17.2.0
 python-dotenv==1.2.4

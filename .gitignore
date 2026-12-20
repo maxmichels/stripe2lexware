@@ -1,4 +1,4 @@
-# ---- Geheimnisse und lokale Umgebung – niemals ins Repo
+# ---- Secrets and local environment – never commit
 .env
 .env.*
 !.env.example
@@ -7,7 +7,7 @@ venv/
 __pycache__/
 *.py[cod]
 
-# ---- Buchhaltungsdaten gehören nicht ins Repo (liegen im EXPORT_DIR, z. B. OneDrive)
+# ---- Bookkeeping data never belongs in the repo (lives in EXPORT_DIR, e.g. OneDrive)
 export/
 export-test/
 *.csv
@@ -43,11 +43,11 @@ $RECYCLE.BIN/
 *.lnk
 *.stackdump
 
-# ---- OneDrive / Office-Sperrdateien
+# ---- OneDrive / Office lock files
 ~$*
 .~lock.*
 
-# ---- Editoren
+# ---- Editors
 .vscode/
 .idea/
 *.swp

@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 """
-stripe2lexware – Stripe-Umsätze als Einzelumsätze für Lexware Office (CSV-Import)
+stripe2lexware – export Stripe transactions as single-line bank transactions
+for the CSV import of Lexware Office ("Konto ohne Verbindung").
 
-Das Stripe-Konto in Lexware wird wie ein Bankkonto geführt, dessen Saldo dem
-Stripe-Guthaben entspricht (verfügbar + noch nicht ausgezahlt).
+The Stripe account in Lexware is kept like a bank account whose balance equals
+the Stripe balance (available + pending).
 
-Ablauf (beliebig oft aufrufbar, z. B. alle 2–3 Tage, ohne lokale Datenbank):
-  1. Liest alle bisherigen CSV-Dateien im Export-Ordner und sammelt die darin
-     enthaltenen Transaktions-IDs (txn_...). Der Export-Ordner ist das "Gedächtnis"
-     (z. B. per Nextcloud synchronisiert -> läuft auf jedem Rechner gleich).
-  2. Holt alle Stripe-Transaktionen, die dort noch nicht vorkommen – auch solche,
-     die noch nicht ausgezahlt sind.
-  3. Schreibt EINE neue Datei:
-       - je Zahlung/Erstattung eine Zeile (Bruttobetrag, Bestellnummer im Verwendungszweck)
-       - je Auszahlung eine Zeile (-> in Lexware als Geldtransit zur Bank buchen)
-       - je Gebühr eine eigene Zeile direkt hinter ihrem Umsatz (gleiche txn-ID)
-  4. Abgleich: Startsaldo + Summe aller Export-Dateien muss dem aktuellen
-     Stripe-Guthaben entsprechen. Der Startsaldo wird beim ersten Lauf in
-     startsaldo.txt im Export-Ordner festgehalten.
+How it works (run as often as you like, e.g. every 2–3 days; no local database):
+  1. Reads all previous CSV files in the export folder and collects the Stripe
+     transaction IDs (txn_...) they contain. The export folder is the tool's
+     memory – keep it in a synced folder to use the tool on several computers.
+  2. Fetches all Stripe balance transactions that are not in the folder yet,
+     including those that have not been paid out.
+  3. Writes ONE new CSV file:
+       - one line per payment/refund (gross amount, order number in the reference)
+       - one line per payout (book it as a transfer to your bank account in Lexware)
+       - one line per fee, directly after its transaction (same txn ID)
+  4. Reconciliation: opening balance + sum of all export files must equal the
+     current Stripe balance. Nothing is written if it doesn't.
+  5. Checks whether new monthly Stripe fee invoices are available and compares
+     their total with the exported fee lines.
 
-Regel: Jede erzeugte Datei genau einmal in Lexware importieren. Dateien nie löschen
-und nie in Excel/Numbers speichern.
+Rule: import every generated file exactly once into Lexware. Never delete files
+in the export folder and never save them with Excel/Numbers.
 
-Benötigt: pip install stripe python-dotenv
-Konfiguration: .env mit STRIPE_API_KEY=rk_live_... (eingeschränkter Key, nur Lesen)
-               optional EXPORT_DIR=/Pfad/zum/Nextcloud/Ordner
+Requires: pip install -r requirements.txt
+Config:   .env with STRIPE_API_KEY=rk_live_... (restricted, read-only key) – see README.
 """
 
 from __future__ import annotations
@@ -34,33 +35,57 @@ import csv
 import os
 import re
 import sys
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 BASE_DIR = Path(__file__).resolve().parent
-TZ = ZoneInfo("Europe/Berlin")
-LOOKBACK_DAYS = 45      # so weit vor dem letzten Export wird erneut auf Neues geprüft
-START_FILE = "startsaldo.txt"
+LOOKBACK_DAYS = 45  # how far before the last export the tool re-checks for new transactions
 
-ORDER_RE = re.compile(r"(?:order|bestellung)\s*(?:nr\.?\s*)?#?\s*(\d+)", re.IGNORECASE)
+# Files in the export folder (legacy German names from early versions are still read)
+OPENING_FILE = "opening_balance.txt"
+OPENING_FILE_LEGACY = "startsaldo.txt"
+FEE_DIR = "fee_invoices"
+FEE_MARK = "fee_invoices.txt"
+FEE_MARK_LEGACY = "gebuehrenrechnungen.txt"
+
+ORDER_RE = re.compile(r"(?:order|bestellung)\s*(?:no\.?|nr\.?)?\s*#?\s*(\d+)", re.IGNORECASE)
 TXN_RE = re.compile(r"\btxn_[A-Za-z0-9]+")
-OWN_TXN_RE = re.compile(r"\|\s*(txn_[A-Za-z0-9]+)\s*$")  # ID steht immer am Ende des Verwendungszwecks
+OWN_TXN_RE = re.compile(r"\|\s*(txn_[A-Za-z0-9]+)\s*$")  # the ID always ends the reference field
 FEE_NAME = "Stripe Payments Europe Ltd."
-PAYOUT_NAME = "Auszahlung Bankkonto"
+PAYOUT_NAME = "Payout to bank account"
 
 LABELS = {
-    "charge": "Zahlung", "payment": "Zahlung",
-    "refund": "Erstattung", "payment_refund": "Erstattung",
-    "adjustment": "Korrektur", "dispute": "Rückbuchung",
-    "payout": "Auszahlung", "payout_cancel": "Auszahlung storniert",
-    "payout_failure": "Auszahlung fehlgeschlagen",
+    "charge": "Payment", "payment": "Payment",
+    "refund": "Refund", "payment_refund": "Refund",
+    "adjustment": "Adjustment", "dispute": "Dispute",
+    "payout": "Payout", "payout_cancel": "Payout cancelled",
+    "payout_failure": "Payout failed",
 }
 
+FEE_REPORT = "all_fees.vat_invoice_v2.summarized.2"
+FEE_URL = "https://dashboard.stripe.com/settings/plans-and-fees/invoice-history"
+TOTAL_COLS = ("amount", "total_amount", "total", "gross_amount", "gross", "fee_amount", "net_amount", "net")
 
-# ---------------------------------------------------------------- Hilfsfunktionen
+
+# ---------------------------------------------------------------- configuration
+
+TZ = ZoneInfo("Europe/Berlin")
+CURRENCY = "eur"
+
+
+def configure() -> None:
+    """Read optional settings from the environment (after .env has been loaded)."""
+    global TZ, CURRENCY
+    TZ = ZoneInfo(os.environ.get("TIMEZONE") or "Europe/Berlin")
+    CURRENCY = (os.environ.get("CURRENCY") or "eur").lower()
+
+
+# ---------------------------------------------------------------- helpers
 
 def to_local(ts: int) -> datetime:
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(TZ)
@@ -71,12 +96,12 @@ def fmt_date(ts: int) -> str:
 
 
 def fmt_amount(cents: int) -> str:
-    """Cent -> deutsches Format, z. B. -1234 -> '-12,34'."""
+    """Cents -> German number format as expected by Lexware, e.g. -1234 -> '-12,34'."""
     return f"{Decimal(cents) / 100:.2f}".replace(".", ",")
 
 
 def parse_amount(s: str) -> int:
-    """'-12,34' / '1199' / '-43,8' -> Cent."""
+    """'-12,34' / '1199' / '-43,8' -> cents."""
     return int((Decimal(s.strip().replace(".", "").replace(",", ".")) * 100).to_integral_value())
 
 
@@ -85,9 +110,9 @@ _FORMULA_START = ("=", "+", "-", "@", "|", "%")
 
 
 def clean(text) -> str:
-    """Externe Texte (Kundenname, Beschreibung) CSV-sicher machen:
-    Steuerzeichen/Zeilenumbrüche entfernen und Formel-Präfixe (=, +, -, @ …) abschneiden,
-    damit die Datei auch in Excel/Numbers keine Formeln ausführt."""
+    """Make external text (customer name, description) safe for CSV:
+    remove control characters/line breaks and strip formula prefixes (=, +, -, @ …),
+    so the file never executes formulas when opened in Excel/Numbers."""
     text = _CTRL_RE.sub(" ", str(text or "")).strip()
     while text.startswith(_FORMULA_START):
         text = text[1:].lstrip()
@@ -95,7 +120,7 @@ def clean(text) -> str:
 
 
 def g(obj, key, default=None):
-    """Sicherer Zugriff auf dicts (Stripe-Objekte werden vorher umgewandelt)."""
+    """Safe access to dicts (Stripe objects are converted to dicts beforehand)."""
     if not isinstance(obj, dict):
         return default
     val = obj.get(key, default)
@@ -103,7 +128,7 @@ def g(obj, key, default=None):
 
 
 def order_ref(*objs) -> str | None:
-    """Bestellnummer aus Metadaten (WooCommerce-Plugin) oder Beschreibung ermitteln."""
+    """Order number from metadata (e.g. WooCommerce Stripe plugin) or from the description."""
     for o in objs:
         meta = g(o, "metadata", {}) or {}
         for key in ("order_number", "order_id", "Order ID", "order"):
@@ -120,13 +145,13 @@ def payer_name(charge) -> str:
     bd = g(charge, "billing_details", {}) or {}
     meta = g(charge, "metadata", {}) or {}
     return clean(g(bd, "name") or meta.get("customer_name") or g(bd, "email")
-                 or meta.get("customer_email")) or "Stripe-Kunde"
+                 or meta.get("customer_email")) or "Stripe customer"
 
 
-# ---------------------------------------------------------------- Kernlogik
+# ---------------------------------------------------------------- core logic
 
 def txn_row(t) -> dict:
-    """Eine CSV-Zeile für eine Stripe-Transaktion (Bruttobetrag, ohne Gebühr)."""
+    """One CSV line for a Stripe balance transaction (gross amount, fee excluded)."""
     ttype = g(t, "type")
     src = g(t, "source")
     tid = g(t, "id")
@@ -135,8 +160,8 @@ def txn_row(t) -> dict:
         po_id = g(src, "id") or (src if isinstance(src, str) else "")
         when = g(src, "arrival_date") or g(t, "created")
         return {"ts": when, "name": PAYOUT_NAME,
-                "zweck": f"{LABELS[ttype]} {po_id} (Geldtransit) | {tid}",
-                "betrag": int(g(t, "amount", 0))}
+                "ref": f"{LABELS[ttype]} {po_id} (transfer) | {tid}",
+                "amount": int(g(t, "amount", 0))}
 
     charge = pi = None
     if ttype in ("charge", "payment"):
@@ -146,44 +171,44 @@ def txn_row(t) -> dict:
         charge = g(src, "charge")
         pi = g(charge, "payment_intent")
 
-    ref = order_ref(charge, pi, src)
+    order = order_ref(charge, pi, src)
     parts = [LABELS.get(ttype, ttype)]
-    if ref:
-        parts.append(f"Bestellung {ref}")
-    desc = TXN_RE.sub("", clean(g(t, "description", "")))  # keine fremden txn-IDs übernehmen
-    if desc and not (ref and ref in desc):
+    if order:
+        parts.append(f"Order {order}")
+    desc = TXN_RE.sub("", clean(g(t, "description", "")))  # never copy foreign txn IDs
+    if desc and not (order and order in desc):
         parts.append(desc)
     parts.append(tid)
     return {"ts": g(t, "created"), "name": payer_name(charge) if charge else "Stripe",
-            "zweck": " | ".join(parts), "betrag": int(g(t, "amount", 0))}
+            "ref": " | ".join(parts), "amount": int(g(t, "amount", 0))}
 
 
 def build_rows(txns) -> list[dict]:
-    """Alle Zeilen eines Exports: je Transaktion eine Zeile, Gebühr jeweils als eigene Zeile direkt danach."""
+    """All lines of one export: one line per transaction, each fee as its own line right after it."""
     rows = []
     for t in txns:
-        if g(t, "currency", "eur") != "eur":
-            raise ValueError(f"Transaktion {g(t, 'id')} nicht in EUR – bitte manuell prüfen.")
+        if g(t, "currency", CURRENCY) != CURRENCY:
+            raise ValueError(f"Transaction {g(t, 'id')} is not in {CURRENCY.upper()} – please check manually.")
         amount, fee, net = int(g(t, "amount", 0)), int(g(t, "fee", 0)), int(g(t, "net", 0))
         if amount - fee != net:
-            raise ValueError(f"Transaktion {g(t, 'id')}: Betrag/Gebühr/Netto passen nicht zusammen.")
+            raise ValueError(f"Transaction {g(t, 'id')}: amount, fee and net don't add up.")
         row = txn_row(t)
         row["seq"] = 0
         rows.append(row)
         if fee:
-            ref = re.search(r"Bestellung \S+", row["zweck"])
-            zweck = "Stripe-Gebühr" + (f" | {ref.group(0)}" if ref else "") + f" | {g(t, 'id')}"
-            rows.append({"ts": row["ts"], "name": FEE_NAME, "zweck": zweck, "betrag": -fee, "seq": 1})
+            order = re.search(r"Order \S+", row["ref"])
+            ref = "Stripe fee" + (f" | {order.group(0)}" if order else "") + f" | {g(t, 'id')}"
+            rows.append({"ts": row["ts"], "name": FEE_NAME, "ref": ref, "amount": -fee, "seq": 1})
 
-    # chronologisch; Gebühr direkt hinter ihrem Umsatz
-    rows.sort(key=lambda r: (r["ts"], r["zweck"].rsplit("| ", 1)[-1], r["seq"]))
+    # chronological; each fee directly after its transaction
+    rows.sort(key=lambda r: (r["ts"], r["ref"].rsplit("| ", 1)[-1], r["seq"]))
     return rows
 
 
-# ---------------------------------------------------------------- Export-Ordner = Gedächtnis
+# ---------------------------------------------------------------- export folder = memory
 
 def read_exports(export_dir: Path):
-    """-> (exportierte txn-IDs, Summe aller Beträge in Cent, spätestes Datum)."""
+    """-> (exported txn IDs, sum of all amounts in cents, latest date)."""
     ids, total, latest = set(), 0, None
     if export_dir.is_dir():
         for f in sorted(export_dir.glob("stripe_*.csv")):
@@ -195,7 +220,7 @@ def read_exports(export_dir: Path):
                         d = datetime.strptime(row[0].strip(), "%d.%m.%Y").replace(tzinfo=TZ)
                         cents = parse_amount(row[3])
                     except (ValueError, ArithmeticError):
-                        continue  # z. B. alte Kopfzeile
+                        continue  # e.g. a header line
                     m = OWN_TXN_RE.search(row[2])
                     if m:
                         ids.add(m.group(1))
@@ -204,8 +229,13 @@ def read_exports(export_dir: Path):
     return ids, total, latest
 
 
-def read_start(export_dir: Path) -> tuple[int, datetime] | None:
-    f = export_dir / START_FILE
+def opening_file(export_dir: Path) -> Path:
+    legacy = export_dir / OPENING_FILE_LEGACY
+    return legacy if legacy.exists() and not (export_dir / OPENING_FILE).exists() else export_dir / OPENING_FILE
+
+
+def read_opening(export_dir: Path) -> tuple[int, datetime] | None:
+    f = opening_file(export_dir)
     if not f.exists():
         return None
     vals = dict(line.split("=", 1) for line in f.read_text(encoding="utf-8").splitlines()
@@ -216,7 +246,7 @@ def read_start(export_dir: Path) -> tuple[int, datetime] | None:
 # ---------------------------------------------------------------- Stripe
 
 def plain(obj):
-    """StripeObject (ab stripe-python v15 kein dict mehr) rekursiv in dict/list umwandeln."""
+    """Convert StripeObjects (no longer dicts since stripe-python v15) recursively to dict/list."""
     if hasattr(obj, "to_dict"):
         try:
             obj = obj.to_dict(recursive=True)
@@ -229,6 +259,11 @@ def plain(obj):
     return obj
 
 
+def _err(stripe, name):
+    """Stripe error class regardless of SDK version (stripe.X or stripe.error.X)."""
+    return getattr(stripe, name, None) or getattr(stripe.error, name)
+
+
 def fetch_txns(stripe, since_ts: int):
     return [plain(t) for t in stripe.BalanceTransaction.list(
         limit=100, created={"gte": since_ts},
@@ -236,23 +271,16 @@ def fetch_txns(stripe, since_ts: int):
     ).auto_paging_iter()]
 
 
-def stripe_balance_eur(stripe) -> int:
+def stripe_balance(stripe) -> int:
     b = plain(stripe.Balance.retrieve())
     return sum(int(x["amount"]) for k in ("available", "pending")
-               for x in b.get(k, []) if x.get("currency") == "eur")
+               for x in b.get(k, []) if x.get("currency") == CURRENCY)
 
 
-# ---------------------------------------------------------------- Stripe-Gebührenrechnungen
-
-FEE_DIR = "gebuehrenrechnungen"
-FEE_MARK = "gebuehrenrechnungen.txt"
-FEE_REPORT = "all_fees.vat_invoice_v2.summarized.2"
-FEE_URL = "https://dashboard.stripe.com/settings/plans-and-fees/invoice-history"
-TOTAL_COLS = ("total_amount", "total", "gross_amount", "gross", "amount", "fee_amount", "net_amount", "net")
-
+# ---------------------------------------------------------------- Stripe fee invoices
 
 def fee_sums_from_exports(export_dir: Path) -> dict[str, int]:
-    """Summe der Gebührenzeilen je Monat (JJJJ-MM) aus allen Exporten, positiv in Cent."""
+    """Sum of fee lines per month (YYYY-MM) across all exports, positive, in cents."""
     sums: dict[str, int] = defaultdict(int)
     for f in sorted(export_dir.glob("stripe_*.csv")):
         with f.open(encoding="utf-8") as fh:
@@ -274,14 +302,8 @@ def months_between(first: datetime, until_excl: datetime) -> list[str]:
     return out
 
 
-def _err(stripe, name):
-    """Fehlerklasse unabhängig von der SDK-Version (stripe.X oder stripe.error.X)."""
-    return getattr(stripe, name, None) or getattr(stripe.error, name)
-
-
 def run_fee_report(stripe, month: str):
-    """-> (Status, CSV-Text oder Fehlermeldung). Status: ok | nicht_verfuegbar | keine_rechte"""
-    import time
+    """-> (status, CSV text or error message). status: ok | not_available | no_permission"""
     try:
         run = stripe.reporting.ReportRun.create(report_type=FEE_REPORT,
                                                 parameters={"tax_invoice_month": month})
@@ -291,20 +313,20 @@ def run_fee_report(stripe, month: str):
             time.sleep(2)
             run = stripe.reporting.ReportRun.retrieve(run.id)
     except _err(stripe, "PermissionError") as e:
-        return "keine_rechte", str(e.user_message or e)
+        return "no_permission", str(e.user_message or e)
     except _err(stripe, "StripeError") as e:
-        return "nicht_verfuegbar", str(e.user_message or e)
+        return "not_available", str(e.user_message or e)
     if run.status != "succeeded":
-        return "nicht_verfuegbar", str(getattr(run, "error", "") or run.status)
+        return "not_available", str(getattr(run, "error", "") or run.status)
+
     import requests
-    from urllib.parse import urlparse
     url = run.result.url
     u = urlparse(url)
-    if u.scheme != "https" or u.hostname != "files.stripe.com":
-        return "nicht_verfuegbar", f"unerwartete Download-Adresse ({u.hostname}) – abgebrochen."
+    if u.scheme != "https" or u.hostname != "files.stripe.com":  # only send the key to Stripe
+        return "not_available", f"unexpected download host ({u.hostname}) – aborted."
     r = requests.get(url, auth=(stripe.api_key, ""), timeout=60, allow_redirects=False)
     if r.status_code in (401, 403):
-        return "keine_rechte", "Bericht erstellt, aber Download verweigert (Key braucht Leserecht 'Files')."
+        return "no_permission", "report created, but download refused (key needs 'Files: Read')."
     r.raise_for_status()
     return "ok", r.content.decode("utf-8-sig")
 
@@ -324,52 +346,59 @@ def report_total(csv_text: str) -> tuple[int | None, list[dict]]:
     return None, rows
 
 
+def known_fee_months(export_dir: Path) -> set[str]:
+    known = set()
+    for name in (FEE_MARK, FEE_MARK_LEGACY):
+        f = export_dir / name
+        if f.exists():
+            known |= {l.split(";", 1)[0] for l in f.read_text(encoding="utf-8").splitlines()
+                      if l and not l.startswith("#")}
+    return known
+
+
 def check_fee_invoices(stripe, export_dir: Path, dry_run: bool) -> None:
-    info = read_start(export_dir)
+    info = read_opening(export_dir)
     if info is None:
         return
-    mark = export_dir / FEE_MARK
-    known = set()
-    if mark.exists():
-        known = {l.split(";", 1)[0] for l in mark.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")}
+    known = known_fee_months(export_dir)
     exported = fee_sums_from_exports(export_dir)
-    # nur abgeschlossene Monate, in denen laut Exporten Gebühren angefallen sind
+    # only completed months in which the exports contain fees
     todo = [m for m in months_between(info[1], datetime.now(TZ))
             if m not in known and exported.get(m, 0)]
     if not todo:
         return
 
-    print("\nStripe-Gebührenrechnungen:")
+    print("\nStripe fee invoices:")
     for month in todo:
         status, data = run_fee_report(stripe, month)
-        if status == "keine_rechte":
-            print(f"  ⚠ {month}: keine Berechtigung – {data}\n"
-                  f"    Key braucht Leserecht für „Report Runs and Report Types“ und „Files“ (siehe README).")
+        if status == "no_permission":
+            print(f"  ⚠ {month}: no permission – {data}\n"
+                  f"    The key needs 'Financial Reports: Read' and 'Files: Read' (see README).")
             return
-        if status == "nicht_verfuegbar":
-            print(f"  · {month}: noch keine Rechnung ({data})")
+        if status == "not_available":
+            print(f"  · {month}: no invoice yet ({data})")
             continue
 
         total, rows = report_total(data)
         own = exported.get(month, 0)
         if total is None:
-            print(f"  ✱ {month}: Rechnung verfügbar – Summe nicht automatisch erkannt. "
-                  f"Spalten: {', '.join(rows[0].keys()) if rows else '-'}")
-            match = "?"
+            print(f"  ✱ {month}: invoice available – total not recognised. "
+                  f"Columns: {', '.join(rows[0].keys()) if rows else '-'}")
         else:
-            match = "✔ passt" if total == own else f"✘ Abweichung {fmt_amount(total - own)} €"
-            print(f"  ✱ {month}: Rechnung verfügbar – {fmt_amount(total)} € "
-                  f"(Gebührenzeilen in Exporten: {fmt_amount(own)} € → {match})")
-        print(f"    Herunterladen: {FEE_URL}")
+            match = "✔ matches" if total == own else f"✘ difference {fmt_amount(total - own)}"
+            print(f"  ✱ {month}: invoice available – {fmt_amount(total)} "
+                  f"(fee lines in exports: {fmt_amount(own)} → {match})")
+        print(f"    Download: {FEE_URL}")
 
         if not dry_run:
             d = export_dir / FEE_DIR
             d.mkdir(parents=True, exist_ok=True)
-            (d / f"stripe_gebuehren_{month}.csv").write_text(data, encoding="utf-8")
+            (d / f"stripe_fees_{month}.csv").write_text(data, encoding="utf-8")
+            mark = export_dir / FEE_MARK
             new = not mark.exists()
             with mark.open("a", encoding="utf-8") as fh:
                 if new:
-                    fh.write("# Monat;Rechnungssumme;Summe Exporte;gemeldet am\n")
+                    fh.write("# month;invoice total;sum of exported fee lines;reported on\n")
                 fh.write(f"{month};{fmt_amount(total) if total is not None else '?'};"
                          f"{fmt_amount(own)};{datetime.now(TZ):%Y-%m-%d}\n")
 
@@ -377,75 +406,75 @@ def check_fee_invoices(stripe, export_dir: Path, dry_run: bool) -> None:
 def finish(stripe, export_dir: Path, args) -> int:
     try:
         check_fee_invoices(stripe, export_dir, args.dry_run)
-    except Exception as e:  # Gebührenprüfung darf den Export nie verhindern
-        print(f"\n⚠ Prüfung der Gebührenrechnungen fehlgeschlagen: {e}")
+    except Exception as e:  # the fee check must never block the export
+        print(f"\n⚠ Checking the fee invoices failed: {e}")
     return 0
 
 
-# ---------------------------------------------------------------- Main
+# ---------------------------------------------------------------- main
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Neue Stripe-Umsätze -> Lexware-Office-CSV")
-    ap.add_argument("--since", help="nur beim ersten Lauf: Umsätze ab Datum JJJJ-MM-TT")
-    ap.add_argument("--dry-run", action="store_true", help="nichts schreiben, nur anzeigen")
+    ap = argparse.ArgumentParser(description="Export new Stripe transactions as Lexware Office CSV")
+    ap.add_argument("--since", help="first run only: export transactions from this date (YYYY-MM-DD)")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be exported, write nothing")
     args = ap.parse_args()
 
     try:
         import stripe
         from dotenv import load_dotenv
     except ImportError:
-        print("Bitte zuerst installieren: pip install -r requirements.txt", file=sys.stderr)
+        print("Please install the requirements first: pip install -r requirements.txt", file=sys.stderr)
         return 1
 
     load_dotenv(BASE_DIR / ".env")
+    configure()
     export_dir = Path(os.environ.get("EXPORT_DIR") or BASE_DIR / "export").expanduser()
 
     stripe.api_key = os.environ.get("STRIPE_API_KEY", "")
     if not stripe.api_key.startswith(("rk_", "sk_")):
-        print("STRIPE_API_KEY fehlt in .env", file=sys.stderr)
+        print("STRIPE_API_KEY is missing in .env", file=sys.stderr)
         return 1
     if stripe.api_key.startswith("sk_"):
         if os.environ.get("ALLOW_SECRET_KEY") != "1":
-            print("✘ Voller Secret Key (sk_...) erkannt. Bitte einen eingeschränkten Key (rk_...) verwenden.\n"
-                  "  Nur wenn du das Risiko bewusst trägst: ALLOW_SECRET_KEY=1 in .env setzen.", file=sys.stderr)
+            print("✘ Full secret key (sk_...) detected. Please use a restricted key (rk_...).\n"
+                  "  Only if you knowingly accept the risk: set ALLOW_SECRET_KEY=1 in .env.", file=sys.stderr)
             return 1
-        print("⚠  Achtung: voller Secret Key in Benutzung.\n")
+        print("⚠  Warning: using a full secret key.\n")
 
     done, exported_total, last = read_exports(export_dir)
-    start_info = read_start(export_dir)
-    first_run = start_info is None
+    opening_info = read_opening(export_dir)
+    first_run = opening_info is None
 
     if first_run:
         if not args.since:
-            print(f"Erster Lauf (keine {START_FILE} in {export_dir}).\n"
-                  f"Bitte mit --since JJJJ-MM-TT angeben, ab wann Umsätze exportiert werden sollen.",
+            print(f"First run (no {OPENING_FILE} in {export_dir}).\n"
+                  f"Please pass --since YYYY-MM-DD to choose where the export should start.",
                   file=sys.stderr)
             return 1
         if done or exported_total:
-            print(f"✘ Im Export-Ordner liegen schon CSV-Dateien, aber keine {START_FILE}.\n"
-                  f"  Testdateien bitte in einen anderen Ordner verschieben.", file=sys.stderr)
+            print(f"✘ The export folder already contains CSV files but no {OPENING_FILE}.\n"
+                  f"  Please move test files to another folder.", file=sys.stderr)
             return 1
         since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=TZ)
     else:
-        start, first_since = start_info
+        opening, first_since = opening_info
         if args.since:
-            print("Hinweis: --since wird nur beim ersten Lauf benötigt und hier ignoriert.\n")
+            print("Note: --since is only needed on the first run and is ignored now.\n")
         since = max(first_since, (last or datetime.now(TZ)) - timedelta(days=LOOKBACK_DAYS))
 
     try:
-        balance_before = stripe_balance_eur(stripe)
+        balance_before = stripe_balance(stripe)
         txns = [t for t in fetch_txns(stripe, int(since.timestamp())) if t["id"] not in done]
-        balance_after = stripe_balance_eur(stripe)
+        balance_after = stripe_balance(stripe)
     except _err(stripe, "PermissionError") as e:
-        print(f"✘ Fehlende Berechtigung am Stripe-Key:\n  {e.user_message or e}\n"
-              f"  Benötigte Rechte: siehe README → \"Create the Stripe API key\".", file=sys.stderr)
+        print(f"✘ The Stripe key is missing a permission:\n  {e.user_message or e}\n"
+              f"  Required permissions: see README → \"Create the Stripe API key\".", file=sys.stderr)
         return 1
     except _err(stripe, "AuthenticationError") as e:
-        print(f"✘ Stripe-Key ungültig oder widerrufen: {e.user_message or e}", file=sys.stderr)
+        print(f"✘ Stripe key invalid or revoked: {e.user_message or e}", file=sys.stderr)
         return 1
     if balance_before != balance_after:
-        print("✘ Während des Abrufs hat sich das Stripe-Guthaben geändert. Bitte gleich nochmal starten.",
-              file=sys.stderr)
+        print("✘ The Stripe balance changed while fetching. Please run again in a moment.", file=sys.stderr)
         return 1
 
     try:
@@ -454,55 +483,56 @@ def main() -> int:
         print(f"✘ {e}", file=sys.stderr)
         return 2
 
-    new_total = sum(r["betrag"] for r in rows)
+    new_total = sum(r["amount"] for r in rows)
     if first_run:
-        start = balance_after - new_total   # Guthaben aus der Zeit vor --since
-    expected = start + exported_total + new_total
+        opening = balance_after - new_total  # balance from before --since
+    expected = opening + exported_total + new_total
 
     for r in rows:
-        print(f"  {fmt_date(r['ts'])}  {fmt_amount(r['betrag']):>10}  {r['name'][:28]:<28}  {r['zweck']}")
-    print(f"\n  Neue Zeilen: {len(rows)}   Summe: {fmt_amount(new_total)} €")
-    print(f"  Stripe-Guthaben jetzt: {fmt_amount(balance_after)} €   "
-          f"erwartet laut Exporten: {fmt_amount(expected)} €")
+        print(f"  {fmt_date(r['ts'])}  {fmt_amount(r['amount']):>10}  {r['name'][:28]:<28}  {r['ref']}")
+    print(f"\n  New lines: {len(rows)}   Sum: {fmt_amount(new_total)}")
+    print(f"  Stripe balance now: {fmt_amount(balance_after)}   "
+          f"expected from exports: {fmt_amount(expected)}")
 
     if expected != balance_after:
-        print(f"\n✘ Abweichung {fmt_amount(balance_after - expected)} € – es fehlt etwas oder eine Export-Datei "
-              f"ist doppelt/verändert. Es wurde nichts geschrieben.", file=sys.stderr)
+        print(f"\n✘ Difference of {fmt_amount(balance_after - expected)} – something is missing or an export "
+              f"file is duplicated/modified. Nothing was written.", file=sys.stderr)
         return 2
-    print("  ✔ Abgleich stimmt.")
-    if first_run and start:
-        print(f"  Startsaldo {fmt_amount(start)} € = Guthaben aus der Zeit vor dem {since:%d.%m.%Y} "
-              f"(nicht im Export).")
+    print("  ✔ Reconciliation OK.")
+    if first_run and opening:
+        print(f"  Opening balance {fmt_amount(opening)} = balance from before {since:%d.%m.%Y} "
+              f"(not part of the export).")
 
     if not rows:
-        print("\nKeine neuen Umsätze. Nichts zu tun.")
+        print("\nNo new transactions. Nothing to do.")
         return finish(stripe, export_dir, args)
     if args.dry_run:
-        print("\n(dry-run) Es wurde nichts geschrieben.")
+        print("\n(dry run) Nothing was written.")
         return finish(stripe, export_dir, args)
 
     export_dir.mkdir(parents=True, exist_ok=True)
-    os.umask(0o077)  # Exporte enthalten Kundendaten: nur für den eigenen Benutzer lesbar
+    os.umask(0o077)  # exports contain customer data: readable by the current user only
     if first_run:
-        (export_dir / START_FILE).write_text(
-            f"# Stripe-Guthaben vor dem ersten Export (nicht über dieses Skript gebucht)\n"
-            f"since={since:%Y-%m-%d}\ncents={start}\n# = {fmt_amount(start)} EUR\n", encoding="utf-8")
+        (export_dir / OPENING_FILE).write_text(
+            f"# Stripe balance before the first export (not booked through this tool)\n"
+            f"since={since:%Y-%m-%d}\ncents={opening}\n# = {fmt_amount(opening)} {CURRENCY.upper()}\n",
+            encoding="utf-8")
 
     out = export_dir / f"stripe_{datetime.now(TZ):%Y-%m-%d_%H%M%S}.csv"
     n = 2
-    while out.exists():  # niemals eine vorhandene Datei überschreiben
+    while out.exists():  # never overwrite an existing file
         out = export_dir / f"stripe_{datetime.now(TZ):%Y-%m-%d_%H%M%S}_{n}.csv"
         n += 1
     tmp = export_dir / f".{out.name}.tmp"
     with tmp.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
-        # Keine Kopfzeile: Lexware erwartet ausschließlich Datenzeilen.
-        # Spalten: Buchungsdatum ; Auftraggeber/Empfänger ; Verwendungszweck ; Betrag
+        # No header line: Lexware expects data lines only.
+        # Columns: booking date ; payer/payee ; reference ; amount
         for r in rows:
-            w.writerow([fmt_date(r["ts"]), r["name"], r["zweck"], fmt_amount(r["betrag"])])
+            w.writerow([fmt_date(r["ts"]), r["name"], r["ref"], fmt_amount(r["amount"])])
     tmp.rename(out)
 
-    print(f"\n→ {out}\n  Diese Datei genau einmal in Lexware importieren.")
+    print(f"\n→ {out}\n  Import this file exactly once into Lexware.")
     return finish(stripe, export_dir, args)
 
 
