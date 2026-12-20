@@ -47,6 +47,7 @@ START_FILE = "startsaldo.txt"
 
 ORDER_RE = re.compile(r"(?:order|bestellung)\s*(?:nr\.?\s*)?#?\s*(\d+)", re.IGNORECASE)
 TXN_RE = re.compile(r"\btxn_[A-Za-z0-9]+")
+OWN_TXN_RE = re.compile(r"\|\s*(txn_[A-Za-z0-9]+)\s*$")  # ID steht immer am Ende des Verwendungszwecks
 FEE_NAME = "Stripe Payments Europe Ltd."
 PAYOUT_NAME = "Auszahlung Bankkonto"
 
@@ -79,6 +80,20 @@ def parse_amount(s: str) -> int:
     return int((Decimal(s.strip().replace(".", "").replace(",", ".")) * 100).to_integral_value())
 
 
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_FORMULA_START = ("=", "+", "-", "@", "|", "%")
+
+
+def clean(text) -> str:
+    """Externe Texte (Kundenname, Beschreibung) CSV-sicher machen:
+    Steuerzeichen/Zeilenumbrüche entfernen und Formel-Präfixe (=, +, -, @ …) abschneiden,
+    damit die Datei auch in Excel/Numbers keine Formeln ausführt."""
+    text = _CTRL_RE.sub(" ", str(text or "")).strip()
+    while text.startswith(_FORMULA_START):
+        text = text[1:].lstrip()
+    return text[:200]
+
+
 def g(obj, key, default=None):
     """Sicherer Zugriff auf dicts (Stripe-Objekte werden vorher umgewandelt)."""
     if not isinstance(obj, dict):
@@ -93,7 +108,7 @@ def order_ref(*objs) -> str | None:
         meta = g(o, "metadata", {}) or {}
         for key in ("order_number", "order_id", "Order ID", "order"):
             if meta.get(key):
-                return str(meta[key])
+                return clean(meta[key])
     for o in objs:
         m = ORDER_RE.search(g(o, "description", "") or "")
         if m:
@@ -104,8 +119,8 @@ def order_ref(*objs) -> str | None:
 def payer_name(charge) -> str:
     bd = g(charge, "billing_details", {}) or {}
     meta = g(charge, "metadata", {}) or {}
-    return (g(bd, "name") or meta.get("customer_name") or g(bd, "email")
-            or meta.get("customer_email") or "Stripe-Kunde")
+    return clean(g(bd, "name") or meta.get("customer_name") or g(bd, "email")
+                 or meta.get("customer_email")) or "Stripe-Kunde"
 
 
 # ---------------------------------------------------------------- Kernlogik
@@ -135,7 +150,7 @@ def txn_row(t) -> dict:
     parts = [LABELS.get(ttype, ttype)]
     if ref:
         parts.append(f"Bestellung {ref}")
-    desc = str(g(t, "description", "") or "")
+    desc = TXN_RE.sub("", clean(g(t, "description", "")))  # keine fremden txn-IDs übernehmen
     if desc and not (ref and ref in desc):
         parts.append(desc)
     parts.append(tid)
@@ -181,7 +196,9 @@ def read_exports(export_dir: Path):
                         cents = parse_amount(row[3])
                     except (ValueError, ArithmeticError):
                         continue  # z. B. alte Kopfzeile
-                    ids.update(TXN_RE.findall(row[2]))
+                    m = OWN_TXN_RE.search(row[2])
+                    if m:
+                        ids.add(m.group(1))
                     total += cents
                     latest = d if latest is None or d > latest else latest
     return ids, total, latest
@@ -280,7 +297,12 @@ def run_fee_report(stripe, month: str):
     if run.status != "succeeded":
         return "nicht_verfuegbar", str(getattr(run, "error", "") or run.status)
     import requests
-    r = requests.get(run.result.url, auth=(stripe.api_key, ""), timeout=60)
+    from urllib.parse import urlparse
+    url = run.result.url
+    u = urlparse(url)
+    if u.scheme != "https" or u.hostname != "files.stripe.com":
+        return "nicht_verfuegbar", f"unerwartete Download-Adresse ({u.hostname}) – abgebrochen."
+    r = requests.get(url, auth=(stripe.api_key, ""), timeout=60, allow_redirects=False)
     if r.status_code in (401, 403):
         return "keine_rechte", "Bericht erstellt, aber Download verweigert (Key braucht Leserecht 'Files')."
     r.raise_for_status()
@@ -383,7 +405,11 @@ def main() -> int:
         print("STRIPE_API_KEY fehlt in .env", file=sys.stderr)
         return 1
     if stripe.api_key.startswith("sk_"):
-        print("⚠  Achtung: voller Secret Key. Empfohlen ist ein eingeschränkter Key (rk_...) nur mit Leserechten.\n")
+        if os.environ.get("ALLOW_SECRET_KEY") != "1":
+            print("✘ Voller Secret Key (sk_...) erkannt. Bitte einen eingeschränkten Key (rk_...) verwenden.\n"
+                  "  Nur wenn du das Risiko bewusst trägst: ALLOW_SECRET_KEY=1 in .env setzen.", file=sys.stderr)
+            return 1
+        print("⚠  Achtung: voller Secret Key in Benutzung.\n")
 
     done, exported_total, last = read_exports(export_dir)
     start_info = read_start(export_dir)
@@ -448,6 +474,7 @@ def main() -> int:
         return finish(stripe, export_dir, args)
 
     export_dir.mkdir(parents=True, exist_ok=True)
+    os.umask(0o077)  # Exporte enthalten Kundendaten: nur für den eigenen Benutzer lesbar
     if first_run:
         (export_dir / START_FILE).write_text(
             f"# Stripe-Guthaben vor dem ersten Export (nicht über dieses Skript gebucht)\n"
