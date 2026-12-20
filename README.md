@@ -38,18 +38,21 @@ issue refunds or change anything in your Stripe account.
 4. Name it e.g. `stripe2lexware (read-only)`.
 5. Set **every permission to `None`**, except the following, which you set to **`Read`**:
 
-   | Section | Permission | Level | Permission ID | Used for |
-   | --- | --- | --- | --- | --- |
-   | Core | Balance | Read | `balance_read` | Balance and balance transactions |
-   | Core | Charges | Read | `charge_read` | Customer name, order number; also covers refunds |
-   | Core | PaymentIntents | Read | `payment_intent_read` | Order number from the WooCommerce plugin |
-   | Core | Payouts | Read | `payout_read` | Payout date and ID |
-   | Core | Disputes | Read | `dispute_read` | Details of chargebacks, if any |
-   | Core | Files | Read | `file_read` | Downloading the fee invoice report |
-   | Reporting | Report Runs and Report Types | Read | `report_runs_and_report_types_read` | Checking for new Stripe fee invoices |
+   | Permission (as shown in the Dashboard) | Level | Permission ID | Used for |
+   | --- | --- | --- | --- |
+   | Balance | Read | `balance_read` | Balance and balance transactions |
+   | Charges and Refunds | Read | `charge_read` | Customer name, order number, refunds |
+   | Payment Intents | Read | `payment_intent_read` | Order number from the WooCommerce plugin |
+   | Payouts | Read | `payout_read` | Payout date and ID |
+   | Payment Disputes | Read | `dispute_read` | Details of chargebacks, if any |
+   | Files | Read | `file_read` | Downloading the fee invoice report |
+   | Financial Reports | Read | `report_runs_and_report_types_read` | Checking for new Stripe fee invoices |
 
-   Tip: use the search field in the permission dialog and search for the permission ID.
-   *Report Runs and Report Types* only needs **Read** — Stripe allows creating report runs with read access.
+   Stripe renames permissions in the Dashboard from time to time (older names: *Charges*,
+   *Disputes*, *Report Runs and Report Types*). If a name doesn't match, search for the
+   permission ID instead.
+
+   *Financial Reports* only needs **Read** — Stripe allows creating report runs with read access.
 
 6. Click **Create key** and copy the key (`rk_live_…`) right away.
 7. Put it into `.env`:
